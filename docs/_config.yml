@@ -1,7 +1,7 @@
-title: Hidden Folders Access
+title: Hidden Folders Papão Mode
 description: Obsidian plugin that makes hidden folders first-class citizens of your vault.
-url: https://dsebastien.github.io
-baseurl: /obsidian-hidden-folders-access
+url: https://alexandrefortes.github.io
+baseurl: /obsidian-hidden-folders-papao-mode
 
 remote_theme: just-the-docs/just-the-docs
 
@@ -10,7 +10,7 @@ plugins:
 
 # Left-sidebar "auxiliary" links (top-right on desktop).
 aux_links:
-    GitHub: https://github.com/dsebastien/obsidian-hidden-folders-access
+    GitHub: https://github.com/alexandrefortes/obsidian-hidden-folders-papao-mode
 
 # Client-side search (no Algolia / external service).
 search_enabled: true

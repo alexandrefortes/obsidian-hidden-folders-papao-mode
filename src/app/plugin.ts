@@ -1,5 +1,5 @@
 import { registerWhatsNewView } from './whats-new'
-import { debounce, Notice, Plugin, TAbstractFile } from 'obsidian'
+import { type App, debounce, Notice, Plugin, TAbstractFile } from 'obsidian'
 import { produce } from 'immer'
 import type { Draft } from 'immer'
 import {
@@ -16,18 +16,24 @@ const INDEX_PROGRESS_INTERVAL_MS = 500
 const COMPLETION_NOTICE_MS = 4000
 const ERROR_NOTICE_MS = 8000
 /** Per-vault localStorage key of the metadata-cache snapshot. */
-export const METADATA_SNAPSHOT_KEY = 'hidden-folders-access:metadata-snapshot'
+export const METADATA_SNAPSHOT_KEY = 'hidden-folders-papao-mode:metadata-snapshot'
 const SNAPSHOT_SAVE_DELAY_MS = 5000
+const pendingTeardowns = new WeakMap<App['vault'], Promise<void>>()
 
 export class HiddenFoldersAccessPlugin extends Plugin {
     override settings: PluginSettings = produce(createDefaultSettings(), () => {})
     indexer: HiddenFoldersIndexer = new HiddenFoldersIndexer(this.app)
+    private indexUpdates: Promise<void> = Promise.resolve()
+    private initialized = false
+    private unloaded = false
 
     override async onload(): Promise<void> {
         // Must run before anything can call saveData (fresh-install detection)
         registerWhatsNewView(this)
-        log('Initializing Hidden Folders Access', 'debug')
+        log('Initializing plugin', 'debug')
         await this.loadSettings()
+        await pendingTeardowns.get(this.app.vault)
+        if (this.unloaded) return
 
         this.addSettingTab(new HiddenFoldersAccessSettingsTab(this.app, this))
 
@@ -37,28 +43,40 @@ export class HiddenFoldersAccessPlugin extends Plugin {
         this.indexer.loadMetadataSnapshot(this.app.loadLocalStorage(METADATA_SNAPSHOT_KEY))
         this.indexer.restoreMetadata(this.settings.enabledFolders)
         this.registerSnapshotTriggers()
+        this.initialized = true
 
         this.addCommand({
             id: 'rescan-hidden-folders',
             name: 'Rescan hidden folders',
             callback: () => {
-                this.runBackgroundSync(this.settings.enabledFolders)
+                this.runBackgroundSync()
             }
         })
 
         // Wait until the vault layout is ready so that reconcile* calls
         // don't race with Obsidian's own startup scan.
         this.app.workspace.onLayoutReady(() => {
-            this.runBackgroundSync(this.settings.enabledFolders)
+            this.runBackgroundSync()
         })
     }
 
     override onunload(): void {
-        log('Unloading Hidden Folders Access', 'debug')
+        this.unloaded = true
+        log('Unloading plugin', 'debug')
         // Synchronous save BEFORE teardown: teardown removes the entries.
         this.requestSnapshotSave.cancel()
-        this.saveMetadataSnapshot()
-        void this.indexer.teardown()
+        if (this.initialized) this.saveMetadataSnapshot()
+
+        // A quick re-enable can construct a new instance on the same vault.
+        const vault = this.app.vault
+        const previous = pendingTeardowns.get(vault)
+        const current = this.indexer.teardown().catch((err: unknown) => {
+            log('Failed to remove hidden folders from the index', 'error', err)
+        })
+        const cleanup = Promise.all([previous, current]).then(() => {
+            if (pendingTeardowns.get(vault) === cleanup) pendingTeardowns.delete(vault)
+        })
+        pendingTeardowns.set(vault, cleanup)
     }
 
     /**
@@ -80,7 +98,9 @@ export class HiddenFoldersAccessPlugin extends Plugin {
     }
 
     private readonly requestSnapshotSave = debounce(
-        () => this.saveMetadataSnapshot(),
+        () => {
+            if (!this.unloaded) this.saveMetadataSnapshot()
+        },
         SNAPSHOT_SAVE_DELAY_MS,
         true
     )
@@ -184,7 +204,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
         // Side effects only after the write landed: a failed persist must not
         // rebuild the index against a filter that was never stored.
         this.indexer.setAllowedExtensions(normalized)
-        this.runBackgroundRebuild(this.settings.enabledFolders)
+        this.runBackgroundRebuild()
     }
 
     /**
@@ -199,7 +219,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
         })
         // Side effects only after the write landed (see updateAllowedExtensions).
         this.indexer.setExcludedFolders(normalized)
-        this.runBackgroundRebuild(this.settings.enabledFolders)
+        this.runBackgroundRebuild()
     }
 
     /**
@@ -213,7 +233,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             draft.enabledFolders = deduped
         })
         // Side effect only after the write landed — see updateSettings.
-        this.runBackgroundSync(deduped)
+        this.runBackgroundSync()
     }
 
     /**
@@ -225,7 +245,6 @@ export class HiddenFoldersAccessPlugin extends Plugin {
      * it committed synchronously).
      */
     async setFolderEnabled(folder: string, enabled: boolean): Promise<void> {
-        let deduped: readonly string[] = []
         await this.updateSettings((draft) => {
             const current = new Set(draft.enabledFolders)
             if (enabled) {
@@ -233,31 +252,28 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             } else {
                 current.delete(folder)
             }
-            deduped = Array.from(current).sort()
-            draft.enabledFolders = [...deduped]
+            draft.enabledFolders = Array.from(current).sort()
         })
         // Side effect only after the write landed — see updateSettings.
-        this.runBackgroundSync(deduped)
+        this.runBackgroundSync()
     }
 
     /**
      * Diff the current indexer state against `target` and spawn one background
      * task per folder that needs to be enabled or disabled.
      */
-    private runBackgroundSync(target: readonly string[]): void {
-        const desired = new Set(target)
-        const current = new Set(this.indexer.getEnabledPrefixes())
-
-        for (const path of desired) {
-            if (!current.has(path) && !this.indexer.isBusy(path)) {
-                void this.startEnableTask(path)
+    private runBackgroundSync(): void {
+        this.queueIndexUpdate(async () => {
+            const desired = new Set(this.settings.enabledFolders)
+            const current = new Set(this.indexer.getEnabledPrefixes())
+            const tasks = Array.from(desired)
+                .filter((path) => !current.has(path))
+                .map((path) => this.startEnableTask(path))
+            for (const path of current) {
+                if (!desired.has(path)) tasks.push(this.startDisableTask(path))
             }
-        }
-        for (const path of current) {
-            if (!desired.has(path) && !this.indexer.isBusy(path)) {
-                this.startDisableTask(path)
-            }
-        }
+            await Promise.allSettled(tasks)
+        })
     }
 
     /**
@@ -265,11 +281,22 @@ export class HiddenFoldersAccessPlugin extends Plugin {
      * a setting (allowlist) changes and the existing injected entries need to
      * be rebuilt under the new filter.
      */
-    private runBackgroundRebuild(target: readonly string[]): void {
-        for (const path of target) {
-            if (this.indexer.isBusy(path)) continue
-            void this.startRebuildTask(path)
-        }
+    private runBackgroundRebuild(): void {
+        this.queueIndexUpdate(async () => {
+            await Promise.allSettled(
+                this.settings.enabledFolders.map((path) => this.startRebuildTask(path))
+            )
+        })
+    }
+
+    private queueIndexUpdate(update: () => Promise<void>): void {
+        this.indexUpdates = this.indexUpdates
+            .then(async () => {
+                if (!this.unloaded) await update()
+            })
+            .catch((err: unknown) => {
+                log('Failed to update hidden folders', 'error', err)
+            })
     }
 
     private async startRebuildTask(path: string): Promise<void> {
@@ -279,6 +306,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             log(`Skipping rebuild for missing folder "${path}"`, 'debug')
             return
         }
+        if (this.unloaded) return
 
         const notice = new Notice(`Rebuilding index for ${path}…`, 0)
         const tick = window.setInterval(() => {
@@ -286,7 +314,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             notice.setMessage(`Rebuilding index for ${path}… ${count} entries`)
         }, INDEX_PROGRESS_INTERVAL_MS)
 
-        this.indexer
+        await this.indexer
             .disablePath(path)
             .then(() => this.indexer.enablePath(path))
             .then(() => {
@@ -314,6 +342,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             log(`Skipping indexing for missing folder "${path}"`, 'debug')
             return
         }
+        if (this.unloaded) return
 
         const notice = new Notice(`Indexing ${path}…`, 0)
         const tick = window.setInterval(() => {
@@ -321,7 +350,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             notice.setMessage(`Indexing ${path}… ${count} entries`)
         }, INDEX_PROGRESS_INTERVAL_MS)
 
-        this.indexer
+        await this.indexer
             .enablePath(path)
             .then(() => {
                 this.requestSnapshotSave()
@@ -340,14 +369,14 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             })
     }
 
-    private startDisableTask(path: string): void {
+    private async startDisableTask(path: string): Promise<void> {
         const notice = new Notice(`Removing ${path} from index…`, 0)
         const tick = window.setInterval(() => {
             const remaining = this.countLoaded(path)
             notice.setMessage(`Removing ${path} from index… ${remaining} entries left`)
         }, INDEX_PROGRESS_INTERVAL_MS)
 
-        this.indexer
+        await this.indexer
             .disablePath(path)
             .then(() => {
                 this.requestSnapshotSave()

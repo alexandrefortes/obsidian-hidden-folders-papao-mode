@@ -14,8 +14,8 @@ Thank you for your interest in contributing to this project!
 1. Fork this repository by clicking the "Fork" button on GitHub
 2. Clone your fork locally:
     ```bash
-    git clone https://github.com/YOUR_USERNAME/obsidian-hidden-folders-access.git
-    cd obsidian-hidden-folders-access
+    git clone https://github.com/YOUR_USERNAME/obsidian-hidden-folders-papao-mode.git
+    cd obsidian-hidden-folders-papao-mode
     ```
 3. Add the upstream repository as a remote:
     ```bash

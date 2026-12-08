@@ -2,14 +2,14 @@
 
 ## Core concepts
 
-| Concept            | Type                                            | Meaning                                                                                                                                                                                               |
-| ------------------ | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hidden root folder | `string` (name starting with `.`)               | A folder that sits directly under the vault root whose name starts with a dot. Obsidian's default behaviour is to ignore these.                                                                       |
-| Enabled prefix     | `string` (e.g. `.claude`)                       | A hidden root folder the user has opted in to. Every descendant of an enabled prefix is made visible to Obsidian.                                                                                     |
-| Injection          | Operation                                       | The act of populating `adapter.files` and `vault.fileMap` for a path that Obsidian would otherwise ignore, via the `reconcile*` methods.                                                              |
-| Patch              | Runtime wrapper on adapter methods              | Lightweight method replacement on `adapter.listRecursiveChild` and `adapter.reconcileFile` that bypasses the hidden filter for enabled prefixes.                                                      |
-| Indexer            | `HiddenFoldersIndexer`                          | Service owning the state of enabled prefixes, patch lifecycle, injection, and teardown.                                                                                                               |
-| Allowed extension  | `string` (lowercase, no leading dot, e.g. `md`) | A file-type suffix the user has opted in to indexing. Files whose extension is absent from the allowlist are skipped during injection and on live fs events. Folders are always traversed regardless. |
+| Concept            | Type                                            | Meaning                                                                                                                                                                                                |
+| ------------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Hidden root folder | `string` (name starting with `.`)               | A folder that sits directly under the vault root whose name starts with a dot. Obsidian's default behaviour is to ignore these.                                                                        |
+| Enabled prefix     | `string` (e.g. `.claude`)                       | A hidden root folder the user has opted in to. Every descendant of an enabled prefix is made visible to Obsidian.                                                                                      |
+| Injection          | Operation                                       | The act of populating `adapter.files` and `vault.fileMap` for a path that Obsidian would otherwise ignore, via the `reconcile*` methods.                                                               |
+| Patch              | Runtime wrapper on adapter methods              | Lightweight method replacement on `adapter.listRecursiveChild` and `adapter.reconcileFile` that bypasses the hidden filter for enabled prefixes.                                                       |
+| Indexer            | `HiddenFoldersIndexer`                          | Service owning the state of enabled prefixes, patch lifecycle, injection, and teardown.                                                                                                                |
+| Allowed extension  | `string` (lowercase, no leading dot, e.g. `md`) | A file-type suffix the user has opted in to indexing. Files without extensions are skipped. A nonempty allowlist further limits which extensions are indexed. Folders are always traversed regardless. |
 
 ## State
 
@@ -28,8 +28,9 @@ The plugin holds state in three places:
 
 2. **Indexer runtime state** (in memory, `HiddenFoldersIndexer`):
     - `enabledPrefixes: Set<string>` — currently injected folders.
-    - `watchedPrefixes: Set<string>` — folders with live fs watchers.
-    - `allowedExtensions: Set<string>` — active extension allowlist. Synced from settings on load and whenever the user updates the list. Empty set means no filter.
+    - `inFlight: Map<string, Promise<void>>` — folder-level operations still settling.
+    - `reconciliations: Map<Promise<void>, string>` — adapter updates in progress, by logical path.
+    - `allowedExtensions: Set<string>` — active extension allowlist. Synced from settings on load and whenever the user updates the list. An empty set admits any nonempty extension. Files without an extension are always skipped.
     - `patches: PatchMemo | null` — references to the original adapter methods, for restoration.
 
 3. **Obsidian's own state** (mutated by the plugin):
@@ -41,8 +42,8 @@ The plugin holds state in three places:
 ## Invariants
 
 - `enabledPrefixes ⊆ settings.enabledFolders` (runtime state may lag during `sync`, but converges).
-- `watchedPrefixes ⊆ enabledPrefixes`.
-- `patches !== null ⇔ enabledPrefixes.size > 0`. Patches are removed as soon as the last folder is disabled, so the adapter incurs no overhead when no folders are enabled.
+- Watchers are tracked by the adapter. Each folder's watchers are stopped as its cleanup runs.
+- Adapter patches are restored after cleanup of the last enabled folder.
 - A patch never changes behaviour for non-enabled paths; each patched method short-circuits with the original behaviour otherwise.
 
 ## Lifecycle events

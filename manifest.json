@@ -1,12 +1,12 @@
 {
-    "id": "hidden-folders-access",
-    "name": "Hidden Folders Access",
+    "id": "hidden-folders-papao-mode",
+    "name": "Hidden Folders Papão Mode",
     "description": "Index hidden root-level folders (e.g. .claude) so they appear in the file tree, metadata cache, and Bases.",
-    "version": "2.2.1",
+    "version": "2.2.2",
     "minAppVersion": "1.13.0",
     "isDesktopOnly": true,
-    "author": "Sébastien Dubois",
-    "authorUrl": "https://dsebastien.net",
+    "author": "Sébastien Dubois and Alexandre Fortes",
+    "authorUrl": "https://github.com/alexandrefortes/obsidian-hidden-folders-papao-mode",
     "fundingUrl": {
         "Join Knowii": "https://www.store.dsebastien.net/product/knowii-community/",
         "GitHub Sponsors": "https://github.com/sponsors/dsebastien",

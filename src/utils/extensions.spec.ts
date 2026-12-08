@@ -47,15 +47,15 @@ describe('extensionNotAllowed', () => {
         expect(extensionNotAllowed('bar.exe', allowed)).toBe(true)
     })
 
-    test('returns false for paths without extensions (likely folders or extensionless files)', () => {
-        expect(extensionNotAllowed('.claude/notes/README', allowed)).toBe(false)
-        expect(extensionNotAllowed('.claude/subfolder', allowed)).toBe(false)
+    test('requires a nonempty extension for files', () => {
+        expect(extensionNotAllowed('.agents/notes/README', allowed)).toBe(true)
+        expect(extensionNotAllowed('.agents/notes/README.', allowed)).toBe(true)
+        expect(extensionNotAllowed('.agents/notes/README', new Set())).toBe(true)
     })
 
-    test('returns false for hidden-only names (.hidden, .claude, .github)', () => {
-        expect(extensionNotAllowed('.claude', allowed)).toBe(false)
-        expect(extensionNotAllowed('.hidden', allowed)).toBe(false)
-        expect(extensionNotAllowed('parent/.github', allowed)).toBe(false)
+    test('distinguishes a hidden name from a hidden file with an extension', () => {
+        expect(extensionNotAllowed('.notes', allowed)).toBe(true)
+        expect(extensionNotAllowed('.notes.md', allowed)).toBe(false)
     })
 
     test('uses only the last dot for extension detection', () => {

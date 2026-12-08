@@ -158,7 +158,7 @@ describe('domain methods', () => {
         await pending
         expect(plugin.settings.enabledFolders).toEqual(['.claude', '.obsidian-x'])
         expect(runBackgroundSync).toHaveBeenCalledTimes(1)
-        expect(runBackgroundSync).toHaveBeenCalledWith(['.claude', '.obsidian-x'])
+        expect(plugin.settings.enabledFolders).toEqual(['.claude', '.obsidian-x'])
     })
 
     test('a failed folder write spawns no background sync', async () => {

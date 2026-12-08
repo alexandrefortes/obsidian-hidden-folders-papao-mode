@@ -26,3 +26,8 @@ If a folder listed in `settings.enabledFolders` does not exist on disk, the plug
 - Re-attempt indexing on every subsequent sync trigger (plugin enable, Obsidian restart, `Rescan hidden folders` command, settings toggle). If the folder reappears, it is indexed then; if not, the plugin stays silent.
 
 Rationale: external workflows (re-cloning `.claude/`, temporary deletion, cross-device config sync) routinely bring dot-folders in and out of existence. Treating "missing" as an error state would spam notifications and erase user configuration.
+
+### File admission and cleanup
+
+- A regular file needs a nonempty extension to enter the index. A nonempty allowlist further restricts which file extensions are accepted. Directory traversal is independent of file extensions.
+- Disabling a folder stops further indexing for that prefix and removes its entries and watchers after pending adapter operations settle. Disabling the plugin applies the same cleanup to every enabled folder.

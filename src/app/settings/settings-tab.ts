@@ -263,7 +263,7 @@ export class HiddenFoldersAccessSettingsTab extends PluginSettingTab {
         return [
             {
                 name: '',
-                desc: 'Comma-separated list of file extensions (without leading dot) that should be indexed inside enabled hidden folders. Folders are always traversed — this list only filters which files are injected into Obsidian. Defaults cover every format Obsidian supports natively (Markdown, Canvas, Bases, images, PDF, audio, video). Changes are applied when you click Save — this triggers a full rebuild of every enabled folder in the background.',
+                desc: 'Comma-separated list of file extensions. Leave it empty to allow any extension. Files without an extension stay out of the index. Click Save to rebuild enabled folders.',
                 searchable: false,
                 render: (): void => {}
             },

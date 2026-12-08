@@ -20,16 +20,13 @@ export const parseExtensions = (raw: string): string[] => {
 }
 
 /**
- * Returns true when `path` represents a file whose extension is not in the
- * allowlist. Paths without an extension (or hidden-only names like ".claude")
- * always pass through — the caller is expected to combine this with a stat
- * check that confirms file-vs-folder, since folder names can also contain dots.
+ * Returns true when a basename cannot be admitted as a file. The caller still
+ * checks whether it is a directory worth traversing.
  */
 export const extensionNotAllowed = (path: string, allowed: ReadonlySet<string>): boolean => {
-    if (allowed.size === 0) return false
     const name = path.slice(path.lastIndexOf('/') + 1)
     const dot = name.lastIndexOf('.')
-    if (dot <= 0) return false
+    if (dot <= 0 || dot === name.length - 1) return true
     const ext = name.slice(dot + 1).toLowerCase()
-    return !allowed.has(ext)
+    return allowed.size > 0 && !allowed.has(ext)
 }

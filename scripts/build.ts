@@ -62,7 +62,7 @@ async function buildStyles(): Promise<void> {
     console.log('Building Tailwind CSS...')
     try {
         const minifyFlag = isProd ? '--minify' : ''
-        await $`bunx @tailwindcss/cli -i ${STYLES_SRC} -o ${STYLES_OUT} ${minifyFlag}`.quiet()
+        await $`${process.execPath} x --no-install tailwindcss -i ${STYLES_SRC} -o ${STYLES_OUT} ${minifyFlag}`.quiet()
         console.log('CSS build succeeded.')
     } catch (error) {
         console.error('CSS build failed:', error)

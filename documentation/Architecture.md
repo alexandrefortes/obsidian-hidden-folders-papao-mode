@@ -32,17 +32,17 @@ src/
     - `listRecursiveChild(parent, name)`: the original drops hidden paths by calling `reconcileDeletion`. Our wrapper, for whitelisted paths, bypasses the filter and calls `reconcileFileInternal(path, path)` directly.
     - `reconcileFile(e, t, silent)`: same idea — when a watcher event fires for a whitelisted path, skip the hidden check and recurse via `reconcileFileInternal`.
       Originals are restored once the last folder is disabled.
-3. **Filter** — both patched methods consult the indexer's `allowedExtensions` set. For a path whose basename has a disallowed extension, the indexer runs a single `fs.stat` (desktop-only) and skips the reconcile entirely when the entry is a file. Folders, extensionless names, and dot-prefixed names (like `.claude`) always pass through — they're cheap to traverse, and the filter would otherwise hide nested content. This keeps the cascade walking every directory while only injecting files the user cares about.
+3. **Filter** — both patched methods share the same admission check. A basename without an allowed extension passes only if `fs.stat` confirms it is a directory. Files without extensions, including names that have only a leading dot, stay out of the index. The startup snapshot applies the same file filter before restoring entries.
 4. **Populate** — for each enabled folder call `reconcileFolderCreation(path, path)`. It triggers a cascade: `reconcileFolderCreation → listRecursive → listRecursiveChild (patched) → reconcileFileInternal → reconcileFileCreation/reconcileFolderCreation`. All descendants are injected into `adapter.files`, `vault.fileMap`, and emit the vault `create` events that drive the metadata cache and Bases.
 5. **Watch** — call `adapter.watchHiddenRecursive(path)` to register fs.watch handlers on every subdirectory. Watcher events flow through the patched `reconcileFile`, so modify/rename/delete events propagate.
-6. **Disable** — stop every watcher whose key falls under the disabled prefix, then call `reconcileDeletion` for every injected entry (bottom-up so folders empty before they are removed). When the last enabled folder is disabled, restore the original adapter methods.
+6. **Disable** — remove the prefix from the set that admits new entries and wait for its pending adapter operations. Stop the watchers under that prefix, then call `reconcileDeletion` for its injected entries from the leaves up. Restore the original adapter methods when there are no enabled folders.
 
 ## Lifecycle
 
 - `onload`: load settings → register settings tab → register `rescan-hidden-folders` command → load the metadata snapshot and restore it for `settings.enabledFolders` → register the snapshot save triggers → on `workspace.onLayoutReady`, call `runBackgroundSync(settings.enabledFolders)`.
 - `loadSettings` also pushes `settings.allowedExtensions` into the indexer before any reconcile happens, so the filter is live for the initial `runBackgroundSync`.
 - `updateAllowedExtensions(list)`: persists the new list, refreshes the indexer's allowlist, then calls `runBackgroundRebuild` which spawns one disable-then-enable task per currently-enabled folder. Each task shows a single "Rebuilding index for <path>… N entries" notice that converges to the final count.
-- `onunload`: save the metadata snapshot (synchronous), then `indexer.teardown()` removes every injected entry, stops every watcher, and restores the adapter methods.
+- `onunload`: save the metadata snapshot synchronously and stop admitting new work. Wait for pending folder operations, then remove entries and watchers and restore the adapter methods. A new plugin instance on the same vault waits for that cleanup.
 
 ## Metadata snapshot (fast restarts)
 
@@ -73,7 +73,7 @@ Discovery (`listHiddenRootFolders`) is decoupled from indexing: the settings tab
 
 Every enable/disable runs as a fire-and-forget background task owned by the plugin:
 
-- `updateEnabledFolders` persists the new list synchronously (awaited `saveData`) and then calls `runBackgroundSync` which diffs the desired set against `indexer.getEnabledPrefixes()` and spawns one task per delta.
+- `updateEnabledFolders` persists the new list and queues an index update. Each update reads the latest settings and waits for its folder operations before the next queued update starts.
 - Each task creates a persistent `Notice` (timeout 0), polls the loaded-file count every 500 ms to update the message, and hides the notice after a short grace period on completion or error.
 - `HiddenFoldersIndexer` dedupes concurrent operations per path via an `inFlight` map: calling `enablePath('.claude')` twice before the first completes returns the same in-flight promise.
 - The disable loop yields to the event loop every 250 `reconcileDeletion` calls so the main thread can keep servicing UI events on large trees.

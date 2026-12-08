@@ -13,8 +13,8 @@ This guide explains how to build, run, and test the plugin locally.
 ### Clone the Repository
 
 ```bash
-git clone https://github.com/dsebastien/obsidian-hidden-folders-access.git
-cd obsidian-hidden-folders-access
+git clone https://github.com/alexandrefortes/obsidian-hidden-folders-papao-mode.git
+cd obsidian-hidden-folders-papao-mode
 ```
 
 ### Install Dependencies
@@ -132,7 +132,7 @@ This creates optimized production files in the `dist/` directory:
 
 ### Manual Installation
 
-If you prefer not to use the environment variable, manually copy these files to `<YourVault>/.obsidian/plugins/hidden-folders-access/`:
+If you prefer not to use the environment variable, manually copy these files to `<YourVault>/.obsidian/plugins/hidden-folders-papao-mode/`:
 
 - `dist/main.js`
 - `dist/manifest.json`
@@ -158,7 +158,7 @@ If you prefer not to use the environment variable, manually copy these files to 
 ### Plugin not appearing in Obsidian
 
 - Verify `OBSIDIAN_VAULT_LOCATION` points to the correct vault
-- Check that files exist in `<vault>/.obsidian/plugins/hidden-folders-access/`
+- Check that files exist in `<vault>/.obsidian/plugins/hidden-folders-papao-mode/`
 - Restart Obsidian
 - Ensure Community plugins are enabled
 

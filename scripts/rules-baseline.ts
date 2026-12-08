@@ -98,7 +98,7 @@ const currentCompilerOptions = async (): Promise<{
     compilerOptions: Record<string, boolean>
     types: string[]
 }> => {
-    const shown = await $`bunx tsc --showConfig`.quiet().text()
+    const shown = await $`${process.execPath} x --no-install tsc --showConfig`.quiet().text()
     const parsed = JSON.parse(shown) as {
         compilerOptions?: Record<string, unknown>
     }

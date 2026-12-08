@@ -5,7 +5,7 @@ nav_order: 3
 
 # Configuration
 
-Everything is configured in **Settings → Hidden Folders Access**.
+Everything is configured in **Settings → Hidden Folders Papão Mode**.
 
 ## Settings
 
@@ -27,7 +27,7 @@ The Obsidian configuration directory (usually `.obsidian/`) is never listed and 
 Settings are saved per-vault in:
 
 ```
-<Vault>/.obsidian/plugins/hidden-folders-access/data.json
+<Vault>/.obsidian/plugins/hidden-folders-papao-mode/data.json
 ```
 
 Schema:
@@ -40,7 +40,7 @@ Schema:
 }
 ```
 
-`allowedExtensions` is always stored lowercase, without leading dots. Missing or empty entries fall back to the defaults (every format Obsidian supports natively).
+`allowedExtensions` is always stored lowercase, without leading dots. A missing list falls back to the defaults. An empty list allows any nonempty extension. Files without an extension are excluded in both cases.
 
 You can back up or version-control this file alongside your vault config.
 

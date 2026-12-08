@@ -7,18 +7,18 @@ nav_order: 2
 
 ## Getting Started
 
-1. Install the plugin (see the [install section of the overview](./README.md#install) for BRAT or manual install) and enable it in **Settings → Community plugins**.
-2. Open **Settings → Hidden Folders Access**. The tab opens instantly and lists every hidden folder it finds at the vault root (excluding Obsidian's own `.obsidian/` config folder). No indexing happens yet.
+1. Install the plugin (see the [install section of the overview](./README.md#install) for local build and installation) and enable it in **Settings → Community plugins**.
+2. Open **Settings → Hidden Folders Papão Mode**. The tab opens instantly and lists every hidden folder it finds at the vault root (excluding Obsidian's own `.obsidian/` config folder). No indexing happens yet.
 3. Toggle on any folder you want Obsidian to index. A notification appears (_"Indexing .claude…"_) and the work runs in the background. You can close the settings tab and keep working — when the folder is fully indexed the notification updates to _"Indexed .claude (N entries)"_ and disappears on its own.
 4. Toggle off to reverse the process. Another background task removes the entries from Obsidian's cache; nothing on disk is touched.
 
-Your selection is persisted per-vault in `.obsidian/plugins/hidden-folders-access/data.json` and re-applied on startup.
+Your selection is persisted per-vault in `.obsidian/plugins/hidden-folders-papao-mode/data.json` and re-applied on startup.
 
 ## Commands
 
-| Command                                      | Description                                                                                                                                             |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hidden Folders Access: Rescan hidden folders | Re-apply indexing for every enabled folder in the background. Useful after bulk-changing files on disk through a tool that can't trigger file watchers. |
+| Command                                          | Description                                                                                                                                             |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hidden Folders Papão Mode: Rescan hidden folders | Re-apply indexing for every enabled folder in the background. Useful after bulk-changing files on disk through a tool that can't trigger file watchers. |
 
 The settings tab also has a **Refresh** button that re-scans the vault root for newly-created hidden folders. That only refreshes the list — it does not touch already-indexed folders.
 
@@ -30,7 +30,7 @@ Under the **File types** heading in the settings tab you'll find an **Allowed ex
 2. Click **Save**. Every enabled folder is rebuilt in the background with its own progress notice. The Save button stays disabled until your edits actually differ from the persisted list.
 3. Click **Reset to defaults** to restore the full list — this applies immediately without needing Save.
 
-Folders are always traversed regardless of the allowlist, so nested markdown files remain reachable even if their parent folder sits under sub-folders containing disallowed files.
+Directories are traversed regardless of their extension. Files without a real extension, including names such as `.env`, are excluded. An empty list allows any nonempty extension.
 
 ## Skipping folders inside a hidden folder
 

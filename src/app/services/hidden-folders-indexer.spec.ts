@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, test } from 'bun:test'
+import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { App } from 'obsidian'
 import { HiddenFoldersIndexer } from './hidden-folders-indexer'
 
@@ -47,7 +50,7 @@ describe('HiddenFoldersIndexer', () => {
     })
 
     describe('extension allowlist', () => {
-        test('is empty by default (no filtering)', () => {
+        test('is empty before settings are applied', () => {
             expect(indexer.getAllowedExtensions()).toEqual([])
         })
 
@@ -168,6 +171,122 @@ describe('HiddenFoldersIndexer', () => {
     })
 })
 
+function makeAdapterApp(root = '') {
+    const indexed = new Set<string>()
+    const watchers: Record<string, boolean> = {}
+    const adapter = {
+        files: {} as Record<string, unknown>,
+        list: mock(() => Promise.resolve({ files: [], folders: ['.agents'] })),
+        listRecursiveChild: mock((_parent: string, _name: string) => Promise.resolve()),
+        reconcileFile: mock((_fullPath: string, _path: string) => Promise.resolve()),
+        reconcileFolderCreation: mock((_fullPath: string, path: string) => {
+            indexed.add(path)
+            return Promise.resolve()
+        }),
+        reconcileFileInternal: mock((_fullPath: string, path: string) => {
+            indexed.add(path)
+            return Promise.resolve()
+        }),
+        reconcileDeletion: mock((_fullPath: string, path: string) => {
+            indexed.delete(path)
+            return Promise.resolve()
+        }),
+        watchHiddenRecursive: mock((path: string) => {
+            watchers[path] = true
+            return Promise.resolve()
+        }),
+        stopWatchPath: mock((path: string) => {
+            delete watchers[path]
+        }),
+        trigger: mock(() => {}),
+        getFullRealPath: (path: string) => join(root, path),
+        watchers
+    }
+    const app = {
+        vault: {
+            adapter,
+            configDir: DEFAULT_CONFIG_DIR,
+            getAllLoadedFiles: () => Array.from(indexed, (path) => ({ path }))
+        }
+    }
+    return { adapter, indexed, indexer: new HiddenFoldersIndexer(app as unknown as App) }
+}
+
+describe('file admission and teardown', () => {
+    test('both adapter entry points admit allowed notes and traverse directories', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'hfa-filter-'))
+        const { adapter, indexed, indexer } = makeAdapterApp(root)
+        try {
+            await mkdir(join(root, '.agents', 'skills'), { recursive: true })
+            await writeFile(join(root, '.agents', 'README'), 'ordinary fixture')
+            await writeFile(join(root, '.agents', '.notes'), 'ordinary fixture')
+            await writeFile(join(root, '.agents', 'skills', 'SKILL.MD'), 'ordinary fixture')
+            indexer.setAllowedExtensions(['md'])
+            await indexer.enablePath('.agents')
+
+            await adapter.listRecursiveChild('.agents', 'skills')
+            await adapter.listRecursiveChild('.agents', 'README')
+            await adapter.reconcileFile('.agents/.notes', '.agents/.notes')
+            await adapter.reconcileFile('.agents/skills/SKILL.MD', '.agents/skills/SKILL.MD')
+
+            expect(indexed).toEqual(
+                new Set(['.agents', '.agents/skills', '.agents/skills/SKILL.MD'])
+            )
+            expect(adapter.trigger).toHaveBeenCalledTimes(2)
+        } finally {
+            await indexer.teardown()
+            await rm(root, { recursive: true, force: true })
+        }
+    })
+
+    test('teardown waits for watcher setup and closes the resulting watcher', async () => {
+        const { adapter, indexed, indexer } = makeAdapterApp()
+        const started = Promise.withResolvers<void>()
+        const resume = Promise.withResolvers<void>()
+        adapter.watchHiddenRecursive.mockImplementationOnce(async (path) => {
+            started.resolve()
+            await resume.promise
+            adapter.watchers[path] = true
+        })
+
+        const activation = indexer.enablePath('.agents')
+        await started.promise
+        const cleanup = indexer.teardown()
+        resume.resolve()
+        await Promise.all([activation, cleanup])
+        await indexer.enablePath('.agents')
+
+        expect(indexed.size).toBe(0)
+        expect(adapter.watchers).toEqual({})
+        expect(adapter.stopWatchPath).toHaveBeenCalledWith('.agents')
+        expect(adapter.watchHiddenRecursive).toHaveBeenCalledTimes(1)
+    })
+
+    test('teardown waits for an adapter update already in progress before clearing the index', async () => {
+        const { adapter, indexed, indexer } = makeAdapterApp()
+        const started = Promise.withResolvers<void>()
+        const resume = Promise.withResolvers<void>()
+        adapter.reconcileFileInternal.mockImplementationOnce(async (_fullPath, path) => {
+            started.resolve()
+            await resume.promise
+            indexed.add(path)
+        })
+        await indexer.enablePath('.agents')
+        const update = adapter.reconcileFile('.agents/skill.md', '.agents/skill.md')
+        await started.promise
+        const cleanup = indexer.teardown()
+        resume.resolve()
+        await Promise.all([update, cleanup])
+
+        expect(indexed.size).toBe(0)
+        expect(adapter.reconcileDeletion).toHaveBeenCalledWith(
+            '.agents/skill.md',
+            '.agents/skill.md',
+            true
+        )
+    })
+})
+
 describe('HiddenFoldersIndexer metadata snapshot', () => {
     interface Entry {
         mtime: number
@@ -260,6 +379,22 @@ describe('HiddenFoldersIndexer metadata snapshot', () => {
         const idx = new HiddenFoldersIndexer(app as unknown as App)
         idx.loadMetadataSnapshot(snapshotOf([['.claude/a.md', 1, 1, 'ha']]))
         expect(idx.restoreMetadata(['.claude'])).toBe(0)
+    })
+
+    test('only restores snapshot paths that match the current filters', () => {
+        const { app, metadataCache } = makeIndexingApp([], ['ha', 'hb', 'hc'])
+        const idx = new HiddenFoldersIndexer(app as unknown as App)
+        idx.setAllowedExtensions(['md'])
+        idx.setExcludedFolders(['private'])
+        idx.loadMetadataSnapshot(
+            snapshotOf([
+                ['.claude/a.md', 1, 1, 'ha'],
+                ['.claude/README', 1, 1, 'hb'],
+                ['.claude/private/b.md', 1, 1, 'hc']
+            ])
+        )
+        expect(idx.restoreMetadata(['.claude'])).toBe(1)
+        expect(Object.keys(metadataCache.fileCache)).toEqual(['.claude/a.md'])
     })
 
     test('capture reads live folders and keeps the saved entries of the others', async () => {

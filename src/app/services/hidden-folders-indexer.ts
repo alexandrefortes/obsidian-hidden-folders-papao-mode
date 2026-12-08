@@ -75,8 +75,9 @@ const yieldToEventLoop = (): Promise<void> =>
  */
 export class HiddenFoldersIndexer {
     private readonly enabledPrefixes = new Set<string>()
-    private readonly watchedPrefixes = new Set<string>()
     private readonly inFlight = new Map<string, Promise<void>>()
+    private readonly reconciliations = new Map<Promise<void>, string>()
+    private teardownTask: Promise<void> | null = null
     private allowedExtensions: Set<string> = new Set()
     private excludedFolders: Set<string> = new Set()
     private patches: PatchMemo | null = null
@@ -193,8 +194,13 @@ export class HiddenFoldersIndexer {
         for (const raw of rawPrefixes) {
             const prefix = this.normalize(raw)
             if (prefix.length === 0) continue
-            const restored = restoreEntries(cache, this.savedEntries, (p) =>
-                this.isUnderPrefix(p, prefix)
+            const restored = restoreEntries(
+                cache,
+                this.savedEntries,
+                (p) =>
+                    this.isUnderPrefix(p, prefix) &&
+                    !isInExcludedFolder(p, this.excludedFolders) &&
+                    !extensionNotAllowed(p, this.allowedExtensions)
             )
             if (restored.size === 0) continue
             const pending = this.restoredByPrefix.get(prefix) ?? new Map<string, FileCacheEntry>()
@@ -267,6 +273,7 @@ export class HiddenFoldersIndexer {
     }
 
     async enablePath(rawPath: string): Promise<void> {
+        if (this.teardownTask !== null) return
         const path = this.normalize(rawPath)
         if (path.length === 0) return
         if (this.enabledPrefixes.has(path)) return
@@ -294,6 +301,7 @@ export class HiddenFoldersIndexer {
             log(`Hidden folder "${path}" does not exist on disk — skipping`, 'debug')
             return
         }
+        if (this.teardownTask !== null) return
 
         this.enabledPrefixes.add(path)
         this.ensurePatched()
@@ -307,7 +315,7 @@ export class HiddenFoldersIndexer {
             await adapter.reconcileFolderCreation(path, path)
         } catch (err) {
             log(`Failed to reconcile folder "${path}"`, 'error', err)
-            this.enabledPrefixes.delete(path)
+            await this.runDisable(path)
             throw err
         } finally {
             // The cascade injects files synchronously as it walks, so every
@@ -315,9 +323,9 @@ export class HiddenFoldersIndexer {
             this.pruneRestored(path)
         }
 
+        if (this.teardownTask !== null) return
         try {
             await adapter.watchHiddenRecursive(path)
-            this.watchedPrefixes.add(path)
         } catch (err) {
             log(`Failed to start file watcher for "${path}"`, 'warn', err)
         }
@@ -344,6 +352,12 @@ export class HiddenFoldersIndexer {
     private async runDisable(path: string): Promise<void> {
         const adapter = this.internalAdapter()
 
+        this.enabledPrefixes.delete(path)
+        const pending = Array.from(this.reconciliations)
+            .filter(([, entry]) => this.isUnderPrefix(entry, path))
+            .map(([task]) => task)
+        await Promise.allSettled(pending)
+
         // Stop any watchers we registered under this prefix.
         const watchers = adapter.watchers ?? {}
         for (const key of Object.keys(watchers)) {
@@ -357,7 +371,6 @@ export class HiddenFoldersIndexer {
                 }
             }
         }
-        this.watchedPrefixes.delete(path)
 
         // Remove entries from the vault cache (bottom-up so parents are emptied
         // before being deleted). Yield to the event loop every chunk so the UI
@@ -382,8 +395,6 @@ export class HiddenFoldersIndexer {
             }
         }
 
-        this.enabledPrefixes.delete(path)
-
         if (this.enabledPrefixes.size === 0) {
             this.restorePatches()
         }
@@ -394,11 +405,22 @@ export class HiddenFoldersIndexer {
     /**
      * Remove all patches and all injected entries. Safe to call on unload.
      */
-    async teardown(): Promise<void> {
-        for (const path of Array.from(this.enabledPrefixes)) {
-            await this.disablePath(path)
-        }
-        this.restorePatches()
+    teardown(): Promise<void> {
+        // Mark teardown before its first await so callbacks cannot admit new work.
+        this.teardownTask ??= Promise.resolve().then(async () => {
+            await Promise.allSettled(this.inFlight.values())
+            try {
+                for (const path of Array.from(this.enabledPrefixes)) {
+                    await this.disablePath(path)
+                }
+            } finally {
+                for (const path of this.restoredByPrefix.keys()) {
+                    this.pruneRestored(path)
+                }
+                this.restorePatches()
+            }
+        })
+        return this.teardownTask
     }
 
     /**
@@ -430,56 +452,28 @@ export class HiddenFoldersIndexer {
         const adapter = this.internalAdapter()
         const originalListRecursiveChild = adapter.listRecursiveChild.bind(adapter)
         const originalReconcileFile = adapter.reconcileFile.bind(adapter)
-        const isEnabled = (path: string | undefined): boolean =>
-            typeof path === 'string' && this.isAnyEnabled(path)
-
         adapter.listRecursiveChild = async (parent: string, name: string): Promise<void> => {
             const combined = parent === '' ? name : `${parent}/${name}`
             const normalized = this.normalize(combined)
-            if (!isEnabled(normalized)) {
+            if (!this.acceptsReconciliation(normalized)) {
                 return originalListRecursiveChild(parent, name)
             }
             // An excluded folder is never reconciled, so its subtree is never listed.
             if (isInExcludedFolder(normalized, this.excludedFolders)) {
                 return
             }
-            if (await this.shouldSkipByExtension(adapter, normalized)) {
-                return
-            }
-            adapter.trigger('raw', normalized)
-            try {
-                await adapter.reconcileFileInternal(normalized, normalized)
-            } catch (err) {
-                if (hasFsENOENT(err)) {
-                    await adapter.reconcileDeletion(normalized, normalized, true)
-                } else {
-                    log(`listRecursiveChild failed for "${normalized}"`, 'warn', err)
-                }
-            }
+            await this.reconcileEntry(adapter, normalized, normalized, true)
         }
 
         adapter.reconcileFile = async (e: string, t: string, silent?: boolean): Promise<void> => {
-            if (!isEnabled(t)) {
+            if (!this.acceptsReconciliation(t)) {
                 return originalReconcileFile(e, t, silent)
             }
             // Watcher events from inside an excluded folder (a package install) are dropped.
             if (isInExcludedFolder(t, this.excludedFolders)) {
                 return
             }
-            if (await this.shouldSkipByExtension(adapter, t)) {
-                return
-            }
-            const flag = silent ?? true
-            adapter.trigger('raw', t)
-            try {
-                await adapter.reconcileFileInternal(e, t)
-            } catch (err) {
-                if (hasFsENOENT(err)) {
-                    await adapter.reconcileDeletion(e, t, flag)
-                } else {
-                    log(`reconcileFile failed for "${t}"`, 'warn', err)
-                }
-            }
+            await this.reconcileEntry(adapter, e, t, silent ?? true)
         }
 
         this.patches = { originalListRecursiveChild, originalReconcileFile }
@@ -493,27 +487,54 @@ export class HiddenFoldersIndexer {
         this.patches = null
     }
 
-    /**
-     * Returns true when `path` points to a regular file whose extension is
-     * not on the allowlist. Folders, symlinks, and paths that no longer exist
-     * are always allowed through — the downstream reconcile logic handles them.
-     *
-     * Uses `fs.stat` (desktop-only) to distinguish files from folders reliably,
-     * since folder names can contain dots and file names can lack extensions.
-     */
-    private async shouldSkipByExtension(adapter: InternalAdapter, path: string): Promise<boolean> {
-        if (!extensionNotAllowed(path, this.allowedExtensions)) return false
-        let fullPath: string
+    private acceptsReconciliation(path: string): boolean {
+        return this.teardownTask === null && this.isAnyEnabled(path)
+    }
+
+    private async reconcileEntry(
+        adapter: InternalAdapter,
+        fullPath: string,
+        path: string,
+        silent: boolean
+    ): Promise<void> {
+        const task = this.runReconciliation(adapter, fullPath, path, silent)
+        this.reconciliations.set(task, path)
         try {
-            fullPath = adapter.getFullRealPath(path)
-        } catch {
-            return false
+            await task
+        } finally {
+            this.reconciliations.delete(task)
         }
+    }
+
+    private async runReconciliation(
+        adapter: InternalAdapter,
+        fullPath: string,
+        path: string,
+        silent: boolean
+    ): Promise<void> {
         try {
-            const s = await stat(fullPath)
-            return s.isFile()
-        } catch {
-            return false
+            if (extensionNotAllowed(path, this.allowedExtensions)) {
+                // Only a directory can pass when its own name is outside the file allowlist.
+                const entry = await stat(adapter.getFullRealPath(path))
+                if (!this.acceptsReconciliation(path)) return
+                if (!entry.isDirectory()) {
+                    if (Object.hasOwn(adapter.files, path)) {
+                        await adapter.reconcileDeletion(fullPath, path, silent)
+                    }
+                    return
+                }
+            }
+
+            adapter.trigger('raw', path)
+            await adapter.reconcileFileInternal(fullPath, path)
+        } catch (err) {
+            if (hasFsENOENT(err)) {
+                if (this.acceptsReconciliation(path)) {
+                    await adapter.reconcileDeletion(fullPath, path, silent)
+                }
+            } else {
+                log(`Failed to reconcile "${path}"`, 'warn', err)
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 # Configuration
 
-Settings are persisted via `Plugin.loadData` / `Plugin.saveData` (file: `.obsidian/plugins/hidden-folders-access/data.json`).
+Settings are persisted via `Plugin.loadData` / `Plugin.saveData` (file: `.obsidian/plugins/hidden-folders-papao-mode/data.json`).
 
 ## Schema
 
@@ -10,8 +10,8 @@ interface PluginSettings {
     // indexed by Obsidian, e.g. [".claude", ".github"].
     enabledFolders: string[]
     // File extensions (no leading dot, lowercase) that should be injected
-    // when indexing. Folders are always traversed. Missing or empty entries
-    // fall back to DEFAULT_ALLOWED_EXTENSIONS (every Obsidian-native format).
+    // when indexing. Folders are always traversed. Missing lists
+    // fall back to DEFAULT_ALLOWED_EXTENSIONS. An empty list admits any nonempty extension.
     allowedExtensions: string[]
 }
 ```
@@ -30,4 +30,4 @@ Loader normalisation (`Plugin.loadSettings` in `src/app/plugin.ts`):
 
 ## Commands
 
-- `Hidden Folders Access: Rescan hidden folders` — same as the settings button.
+- `Hidden Folders Papão Mode: Rescan hidden folders` — same as the settings button.

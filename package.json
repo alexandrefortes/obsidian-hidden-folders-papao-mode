@@ -1,11 +1,10 @@
 {
-    "name": "hidden-folders-access",
-    "version": "2.2.1",
+    "name": "obsidian-hidden-folders-papao-mode",
+    "version": "2.2.2",
     "description": "Index hidden root-level folders (e.g. .claude) so they appear in the file tree, metadata cache, and Bases.",
     "author": {
-        "name": "Sébastien Dubois",
-        "email": "developassion.sprl@gmail.com",
-        "url": "https://dsebastien.net"
+        "name": "Sébastien Dubois and Alexandre Fortes",
+        "url": "https://github.com/alexandrefortes/obsidian-hidden-folders-papao-mode"
     },
     "keywords": [
         "obsidian",
@@ -18,12 +17,12 @@
     "private": true,
     "repository": {
         "type": "git",
-        "url": "git+https://github.com/dsebastien/obsidian-hidden-folders-access.git"
+        "url": "git+https://github.com/alexandrefortes/obsidian-hidden-folders-papao-mode.git"
     },
     "bugs": {
-        "url": "https://github.com/dsebastien/obsidian-hidden-folders-access/issues"
+        "url": "https://github.com/alexandrefortes/obsidian-hidden-folders-papao-mode/issues"
     },
-    "homepage": "https://github.com/dsebastien/obsidian-hidden-folders-access",
+    "homepage": "https://github.com/alexandrefortes/obsidian-hidden-folders-papao-mode",
     "engines": {
         "node": ">=20.0.0",
         "npm": ">=10.1.0"

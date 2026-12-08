@@ -9,6 +9,8 @@ export interface PluginSettings {
      * File extensions (without the leading dot, lowercase) that should be indexed
      * inside enabled hidden folders. Folders are always traversed — this list
      * only controls which files get injected into Obsidian's vault cache.
+     * An empty list admits any nonempty extension. Files without extensions
+     * are always skipped.
      */
     allowedExtensions: string[]
 

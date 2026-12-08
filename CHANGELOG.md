@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.2.2 (2026-12-08)
+
+First version of Hidden Folders Papão Mode, based on Hidden Folders Access 2.2.1.
+
+- Keep files without a real extension out of the index while traversing directories.
+- Finish pending indexing and clear entries and watchers when the plugin is disabled.
+
 ## [2.2.1](https://github.com/dsebastien/obsidian-hidden-folders-access/compare/2.2.0...2.2.1) (2026-11-24)
 
 ### Performance Improvements

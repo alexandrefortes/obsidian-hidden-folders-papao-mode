@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "obsidian-life-tracker-base-view-plugin",
+      "name": "obsidian-hidden-folders-papao-mode",
       "dependencies": {
         "immer": "11.0.1",
         "zod": "^4.1.13",
