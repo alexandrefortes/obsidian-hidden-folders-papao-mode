@@ -24,9 +24,10 @@ export const parseExtensions = (raw: string): string[] => {
  * checks whether it is a directory worth traversing.
  */
 export const extensionNotAllowed = (path: string, allowed: ReadonlySet<string>): boolean => {
-    const name = path.slice(path.lastIndexOf('/') + 1)
+    const name = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1)
     const dot = name.lastIndexOf('.')
-    if (dot <= 0 || dot === name.length - 1) return true
+    if (dot <= 0 || !/[^.\s]/u.test(name.slice(0, dot))) return true
     const ext = name.slice(dot + 1).toLowerCase()
+    if (!ext || /\s/u.test(ext)) return true
     return allowed.size > 0 && !allowed.has(ext)
 }

@@ -15,7 +15,7 @@ import {
     serializeSnapshot
 } from './metadata-cache-snapshot'
 
-type ReconcileFn = (fullPath: string, path: string, silent?: boolean) => Promise<void>
+type ReconcileFn = (fullPath: string, path?: string, silent?: boolean) => Promise<void>
 type ListRecursiveChildFn = (parent: string, name: string) => Promise<void>
 
 /**
@@ -24,7 +24,7 @@ type ListRecursiveChildFn = (parent: string, name: string) => Promise<void>
  * We cast to this shape explicitly rather than polluting the global typings.
  */
 interface InternalAdapter extends DataAdapter {
-    files: Record<string, { type: 'file' | 'folder'; realpath: string }>
+    files?: Record<string, unknown> | null
     watchers?: Record<string, unknown>
     getFullRealPath(path: string): string
     listRecursive(path: string): Promise<void>
@@ -34,12 +34,15 @@ interface InternalAdapter extends DataAdapter {
     reconcileFolderCreation(fullPath: string, path: string): Promise<void>
     reconcileDeletion(fullPath: string, path: string, force?: boolean): Promise<void>
     watchHiddenRecursive(path: string): Promise<void>
+    stopWatchPath?(path: string): void
     trigger(event: string, ...args: unknown[]): void
 }
 
 interface PatchMemo {
     originalListRecursiveChild: ListRecursiveChildFn
     originalReconcileFile: ReconcileFn
+    listRecursiveChild: ListRecursiveChildFn
+    reconcileFile: ReconcileFn
 }
 
 const hasFsENOENT = (err: unknown): boolean =>
@@ -47,6 +50,18 @@ const hasFsENOENT = (err: unknown): boolean =>
 
 const yieldToEventLoop = (): Promise<void> =>
     new Promise((resolve) => window.setTimeout(resolve, 0))
+
+export function normalizeFolderPrefix(path: string): string {
+    return normalizePath(path.replaceAll('\\', '/')).replace(/^\/+|\/+$/g, '')
+}
+
+function logicalAdapterPath(path: string): string | undefined {
+    // An omitted normalized argument is recoverable only from a vault-relative path.
+    if (/^[\\/]/u.test(path) || path.includes(':') || path.split(/[\\/]/u).includes('..')) {
+        return undefined
+    }
+    return normalizeFolderPrefix(path)
+}
 
 /**
  * Makes a set of hidden root-level folders visible to Obsidian's vault cache,
@@ -75,6 +90,7 @@ const yieldToEventLoop = (): Promise<void> =>
  */
 export class HiddenFoldersIndexer {
     private readonly enabledPrefixes = new Set<string>()
+    private readonly pendingRemovals = new Set<string>()
     private readonly inFlight = new Map<string, Promise<void>>()
     private readonly reconciliations = new Map<Promise<void>, string>()
     private teardownTask: Promise<void> | null = null
@@ -124,12 +140,19 @@ export class HiddenFoldersIndexer {
         return Array.from(this.excludedFolders).sort()
     }
 
-    /**
-     * Read-only view of the prefixes that are currently enabled.
-     * Does not include prefixes whose enable/disable is still pending.
-     */
+    /** Prefixes currently admitting adapter updates, including active indexing. */
     getEnabledPrefixes(): readonly string[] {
         return Array.from(this.enabledPrefixes)
+    }
+
+    getManagedPrefixes(): readonly string[] {
+        return Array.from(
+            new Set([
+                ...this.enabledPrefixes,
+                ...this.pendingRemovals,
+                ...this.restoredByPrefix.keys()
+            ])
+        )
     }
 
     /**
@@ -137,7 +160,7 @@ export class HiddenFoldersIndexer {
      * The UI uses this to avoid launching duplicate background tasks.
      */
     isBusy(rawPath: string): boolean {
-        return this.inFlight.has(this.normalize(rawPath))
+        return this.inFlight.has(normalizeFolderPrefix(rawPath))
     }
 
     /**
@@ -160,10 +183,10 @@ export class HiddenFoldersIndexer {
      * names even when they are present on disk.
      */
     async pathExistsOnDisk(rawPath: string): Promise<boolean> {
-        const path = this.normalize(rawPath)
+        const path = normalizeFolderPrefix(rawPath)
         if (path.length === 0) return false
         const rootListing = await this.internalAdapter().list('/')
-        const available = rootListing.folders.map((p) => this.normalize(p))
+        const available = rootListing.folders.map(normalizeFolderPrefix)
         return available.includes(path)
     }
 
@@ -192,7 +215,7 @@ export class HiddenFoldersIndexer {
 
         let total = 0
         for (const raw of rawPrefixes) {
-            const prefix = this.normalize(raw)
+            const prefix = normalizeFolderPrefix(raw)
             if (prefix.length === 0) continue
             const restored = restoreEntries(
                 cache,
@@ -223,7 +246,7 @@ export class HiddenFoldersIndexer {
         const cache = this.metadataCacheInternals()
         if (cache === null) return null
 
-        const configured = configuredFolders.map((p) => this.normalize(p)).filter(Boolean)
+        const configured = configuredFolders.map(normalizeFolderPrefix).filter(Boolean)
         const live = configured.filter((p) => this.enabledPrefixes.has(p) && !this.inFlight.has(p))
         const ownerOf = (path: string): string | undefined =>
             configured.find((prefix) => this.isUnderPrefix(path, prefix))
@@ -248,7 +271,7 @@ export class HiddenFoldersIndexer {
      * True when `path` is inside a folder that is currently enabled.
      */
     isIndexedPath(path: string): boolean {
-        return this.isAnyEnabled(this.normalize(path))
+        return this.isAnyEnabled(normalizeFolderPrefix(path))
     }
 
     /**
@@ -257,37 +280,21 @@ export class HiddenFoldersIndexer {
      * is disabled.
      */
     async sync(paths: readonly string[]): Promise<void> {
-        const wanted = new Set(paths.map((p) => this.normalize(p)).filter((p) => p.length > 0))
-
-        for (const existing of Array.from(this.enabledPrefixes)) {
-            if (!wanted.has(existing)) {
-                await this.disablePath(existing)
-            }
-        }
-
-        for (const target of wanted) {
-            if (!this.enabledPrefixes.has(target)) {
-                await this.enablePath(target)
-            }
-        }
+        const wanted = new Set(paths.map(normalizeFolderPrefix).filter(Boolean))
+        const prefixes = new Set([...this.getManagedPrefixes(), ...this.inFlight.keys(), ...wanted])
+        await Promise.all(
+            Array.from(prefixes, (path) =>
+                wanted.has(path) ? this.enablePath(path) : this.disablePath(path)
+            )
+        )
     }
 
-    async enablePath(rawPath: string): Promise<void> {
-        if (this.teardownTask !== null) return
-        const path = this.normalize(rawPath)
-        if (path.length === 0) return
-        if (this.enabledPrefixes.has(path)) return
-
-        const existing = this.inFlight.get(path)
-        if (existing) return existing
-
-        const task = this.runEnable(path)
-        this.inFlight.set(path, task)
-        try {
-            await task
-        } finally {
-            this.inFlight.delete(path)
-        }
+    enablePath(rawPath: string): Promise<void> {
+        return this.queueFolderOperation(rawPath, async (path) => {
+            if (this.teardownTask !== null || this.enabledPrefixes.has(path)) return
+            if (this.pendingRemovals.has(path)) await this.runDisable(path)
+            if (this.teardownTask === null) await this.runEnable(path)
+        })
     }
 
     private async runEnable(path: string): Promise<void> {
@@ -304,18 +311,21 @@ export class HiddenFoldersIndexer {
         if (this.teardownTask !== null) return
 
         this.enabledPrefixes.add(path)
-        this.ensurePatched()
-        // Before the cascade: each injected file then finds its entry.
-        this.restoreMetadata([path])
-
-        // Obsidian's reconcile* methods take the logical vault path in both
-        // arguments. The second arg is the insensitive/normalized variant —
-        // on sensitive filesystems it's identical to the first.
         try {
+            this.ensurePatched()
+            this.restoreMetadata([path])
+            // Both arguments use the same logical root path.
             await adapter.reconcileFolderCreation(path, path)
         } catch (err) {
             log(`Failed to reconcile folder "${path}"`, 'error', err)
-            await this.runDisable(path)
+            try {
+                await this.runDisable(path)
+            } catch (cleanupError) {
+                throw new AggregateError(
+                    [err, cleanupError],
+                    `Failed to index and clean up "${path}"`
+                )
+            }
             throw err
         } finally {
             // The cascade injects files synchronously as it walks, so every
@@ -333,40 +343,47 @@ export class HiddenFoldersIndexer {
         log(`Enabled hidden folder indexing for "${path}"`, 'debug')
     }
 
-    async disablePath(rawPath: string): Promise<void> {
-        const path = this.normalize(rawPath)
-        if (!this.enabledPrefixes.has(path)) return
+    disablePath(rawPath: string): Promise<void> {
+        return this.queueFolderOperation(rawPath, (path) => this.runDisable(path))
+    }
 
-        const existing = this.inFlight.get(path)
-        if (existing) return existing
-
-        const task = this.runDisable(path)
+    private queueFolderOperation(
+        rawPath: string,
+        operation: (path: string) => Promise<void>
+    ): Promise<void> {
+        const path = normalizeFolderPrefix(rawPath)
+        if (!path || this.teardownTask !== null) return Promise.resolve()
+        const run = (): Promise<void> => operation(path)
+        const previous = this.inFlight.get(path) ?? Promise.resolve()
+        const task = previous.then(run, run).finally(() => {
+            if (this.inFlight.get(path) === task) this.inFlight.delete(path)
+        })
         this.inFlight.set(path, task)
-        try {
-            await task
-        } finally {
-            this.inFlight.delete(path)
-        }
+        return task
     }
 
     private async runDisable(path: string): Promise<void> {
         const adapter = this.internalAdapter()
 
-        this.enabledPrefixes.delete(path)
+        if (!this.enabledPrefixes.delete(path) && !this.pendingRemovals.has(path)) {
+            this.pruneRestored(path)
+            return
+        }
+        this.pendingRemovals.add(path)
         const pending = Array.from(this.reconciliations)
             .filter(([, entry]) => this.isUnderPrefix(entry, path))
             .map(([task]) => task)
         await Promise.allSettled(pending)
 
-        // Stop any watchers we registered under this prefix.
+        const failures: unknown[] = []
         const watchers = adapter.watchers ?? {}
         for (const key of Object.keys(watchers)) {
             if (this.isUnderPrefix(key, path)) {
                 try {
-                    const maybeFn = (adapter as unknown as { stopWatchPath?: (p: string) => void })
-                        .stopWatchPath
-                    maybeFn?.call(adapter, key)
+                    if (!adapter.stopWatchPath) throw new Error('Adapter cannot stop the watcher')
+                    adapter.stopWatchPath(key)
                 } catch (err) {
+                    failures.push(err)
                     log(`Failed to stop watcher for "${key}"`, 'warn', err)
                 }
             }
@@ -375,10 +392,15 @@ export class HiddenFoldersIndexer {
         // Remove entries from the vault cache (bottom-up so parents are emptied
         // before being deleted). Yield to the event loop every chunk so the UI
         // stays responsive for large trees.
-        const toRemove = this.app.vault
-            .getAllLoadedFiles()
-            .filter((f: TAbstractFile) => this.isUnderPrefix(f.path, path))
-            .sort((a, b) => b.path.length - a.path.length)
+        let toRemove: TAbstractFile[] = []
+        try {
+            toRemove = this.app.vault
+                .getAllLoadedFiles()
+                .filter((f) => this.isUnderPrefix(f.path, path))
+                .sort((a, b) => b.path.length - a.path.length)
+        } catch (err) {
+            failures.push(err)
+        }
 
         const chunkSize = 250
         for (let i = 0; i < toRemove.length; i++) {
@@ -388,6 +410,7 @@ export class HiddenFoldersIndexer {
                 adapter.trigger('raw', file.path)
                 await adapter.reconcileDeletion(file.path, file.path, true)
             } catch (err) {
+                failures.push(err)
                 log(`Failed to remove "${file.path}" from vault`, 'warn', err)
             }
             if ((i + 1) % chunkSize === 0) {
@@ -395,10 +418,13 @@ export class HiddenFoldersIndexer {
             }
         }
 
-        if (this.enabledPrefixes.size === 0) {
+        if (this.teardownTask === null && this.enabledPrefixes.size === 0) {
             this.restorePatches()
         }
 
+        if (failures.length) throw new AggregateError(failures, `Failed to clean up "${path}"`)
+        this.pruneRestored(path)
+        this.pendingRemovals.delete(path)
         log(`Disabled hidden folder indexing for "${path}"`, 'debug')
     }
 
@@ -409,16 +435,20 @@ export class HiddenFoldersIndexer {
         // Mark teardown before its first await so callbacks cannot admit new work.
         this.teardownTask ??= Promise.resolve().then(async () => {
             await Promise.allSettled(this.inFlight.values())
+            await Promise.allSettled(this.reconciliations.keys())
+            const failures: unknown[] = []
             try {
-                for (const path of Array.from(this.enabledPrefixes)) {
-                    await this.disablePath(path)
+                for (const path of this.getManagedPrefixes()) {
+                    try {
+                        await this.runDisable(path)
+                    } catch (err) {
+                        failures.push(err)
+                    }
                 }
             } finally {
-                for (const path of this.restoredByPrefix.keys()) {
-                    this.pruneRestored(path)
-                }
                 this.restorePatches()
             }
+            if (failures.length) throw new AggregateError(failures, 'Hidden folder cleanup failed')
         })
         return this.teardownTask
     }
@@ -430,15 +460,16 @@ export class HiddenFoldersIndexer {
     private pruneRestored(prefix: string): void {
         const restored = this.restoredByPrefix.get(prefix)
         if (!restored) return
-        this.restoredByPrefix.delete(prefix)
         const cache = this.metadataCacheInternals()
-        if (cache === null) return
-        const removed = pruneUnclaimed(
-            cache,
-            restored,
-            (p) => this.app.vault.getAbstractFileByPath(p) !== null
-        )
-        if (removed > 0) log(`Dropped ${removed} unclaimed metadata-cache entries`, 'debug')
+        if (cache !== null) {
+            const removed = pruneUnclaimed(
+                cache,
+                restored,
+                (p) => this.app.vault.getAbstractFileByPath(p) !== null
+            )
+            if (removed > 0) log(`Dropped ${removed} unclaimed metadata-cache entries`, 'debug')
+        }
+        this.restoredByPrefix.delete(prefix)
     }
 
     private metadataCacheInternals(): InternalMetadataCache | null {
@@ -450,13 +481,13 @@ export class HiddenFoldersIndexer {
         if (this.patches !== null) return
 
         const adapter = this.internalAdapter()
-        const originalListRecursiveChild = adapter.listRecursiveChild.bind(adapter)
-        const originalReconcileFile = adapter.reconcileFile.bind(adapter)
-        adapter.listRecursiveChild = async (parent: string, name: string): Promise<void> => {
+        const originalListRecursiveChild = adapter.listRecursiveChild
+        const originalReconcileFile = adapter.reconcileFile
+        const listRecursiveChild: ListRecursiveChildFn = async (parent, name) => {
             const combined = parent === '' ? name : `${parent}/${name}`
-            const normalized = this.normalize(combined)
+            const normalized = normalizeFolderPrefix(combined)
             if (!this.acceptsReconciliation(normalized)) {
-                return originalListRecursiveChild(parent, name)
+                return originalListRecursiveChild.call(adapter, parent, name)
             }
             // An excluded folder is never reconciled, so its subtree is never listed.
             if (isInExcludedFolder(normalized, this.excludedFolders)) {
@@ -465,30 +496,42 @@ export class HiddenFoldersIndexer {
             await this.reconcileEntry(adapter, normalized, normalized, true)
         }
 
-        adapter.reconcileFile = async (e: string, t: string, silent?: boolean): Promise<void> => {
-            if (!this.acceptsReconciliation(t)) {
-                return originalReconcileFile(e, t, silent)
+        const reconcileFile: ReconcileFn = async (e, t, silent) => {
+            const path = t === undefined && typeof e === 'string' ? logicalAdapterPath(e) : t
+            if (!this.acceptsReconciliation(path)) {
+                return originalReconcileFile.call(adapter, e, t, silent)
             }
             // Watcher events from inside an excluded folder (a package install) are dropped.
-            if (isInExcludedFolder(t, this.excludedFolders)) {
+            if (isInExcludedFolder(path, this.excludedFolders)) {
                 return
             }
-            await this.reconcileEntry(adapter, e, t, silent ?? true)
+            await this.reconcileEntry(adapter, e, path, silent ?? true)
         }
 
-        this.patches = { originalListRecursiveChild, originalReconcileFile }
+        this.patches = {
+            originalListRecursiveChild,
+            originalReconcileFile,
+            listRecursiveChild,
+            reconcileFile
+        }
+        adapter.listRecursiveChild = listRecursiveChild
+        adapter.reconcileFile = reconcileFile
     }
 
     private restorePatches(): void {
         if (this.patches === null) return
         const adapter = this.internalAdapter()
-        adapter.listRecursiveChild = this.patches.originalListRecursiveChild
-        adapter.reconcileFile = this.patches.originalReconcileFile
+        if (adapter.listRecursiveChild === this.patches.listRecursiveChild) {
+            adapter.listRecursiveChild = this.patches.originalListRecursiveChild
+        }
+        if (adapter.reconcileFile === this.patches.reconcileFile) {
+            adapter.reconcileFile = this.patches.originalReconcileFile
+        }
         this.patches = null
     }
 
-    private acceptsReconciliation(path: string): boolean {
-        return this.teardownTask === null && this.isAnyEnabled(path)
+    private acceptsReconciliation(path: string | undefined): path is string {
+        return typeof path === 'string' && this.teardownTask === null && this.isAnyEnabled(path)
     }
 
     private async reconcileEntry(
@@ -518,9 +561,7 @@ export class HiddenFoldersIndexer {
                 const entry = await stat(adapter.getFullRealPath(path))
                 if (!this.acceptsReconciliation(path)) return
                 if (!entry.isDirectory()) {
-                    if (Object.hasOwn(adapter.files, path)) {
-                        await adapter.reconcileDeletion(fullPath, path, silent)
-                    }
+                    await this.removeIndexedEntry(adapter, fullPath, path, silent)
                     return
                 }
             }
@@ -530,11 +571,32 @@ export class HiddenFoldersIndexer {
         } catch (err) {
             if (hasFsENOENT(err)) {
                 if (this.acceptsReconciliation(path)) {
-                    await adapter.reconcileDeletion(fullPath, path, silent)
+                    await this.removeIndexedEntry(adapter, fullPath, path, silent)
                 }
             } else {
                 log(`Failed to reconcile "${path}"`, 'warn', err)
             }
+        }
+    }
+
+    private async removeIndexedEntry(
+        adapter: InternalAdapter,
+        fullPath: string,
+        path: string,
+        silent: boolean
+    ): Promise<void> {
+        try {
+            const preservedCase = logicalAdapterPath(fullPath)
+            const vault = this.app.vault
+            const indexed =
+                (adapter.files != null && Object.hasOwn(adapter.files, path)) ||
+                vault.getAbstractFileByPath(path) != null ||
+                (preservedCase !== undefined &&
+                    preservedCase !== path &&
+                    vault.getAbstractFileByPath(preservedCase) != null)
+            if (indexed) await adapter.reconcileDeletion(fullPath, path, silent)
+        } catch (err) {
+            log(`Failed to remove "${path}" from the index`, 'warn', err)
         }
     }
 
@@ -548,10 +610,6 @@ export class HiddenFoldersIndexer {
     private isUnderPrefix(path: string, prefix: string): boolean {
         if (path === prefix) return true
         return path.startsWith(`${prefix}/`)
-    }
-
-    private normalize(path: string): string {
-        return normalizePath(path).replace(/^\/+|\/+$/g, '')
     }
 
     private internalAdapter(): InternalAdapter {

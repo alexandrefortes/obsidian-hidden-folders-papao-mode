@@ -39,10 +39,10 @@ src/
 
 ## Lifecycle
 
-- `onload`: load settings → register settings tab → register `rescan-hidden-folders` command → load the metadata snapshot and restore it for `settings.enabledFolders` → register the snapshot save triggers → on `workspace.onLayoutReady`, call `runBackgroundSync(settings.enabledFolders)`.
+- `onload`: load settings, wait for older instances on the same vault, and restore metadata for the configured folders. The layout-ready callback reads the current settings and starts indexing.
 - `loadSettings` also pushes `settings.allowedExtensions` into the indexer before any reconcile happens, so the filter is live for the initial `runBackgroundSync`.
 - `updateAllowedExtensions(list)`: persists the new list, refreshes the indexer's allowlist, then calls `runBackgroundRebuild` which spawns one disable-then-enable task per currently-enabled folder. Each task shows a single "Rebuilding index for <path>… N entries" notice that converges to the final count.
-- `onunload`: save the metadata snapshot synchronously and stop admitting new work. Wait for pending folder operations, then remove entries and watchers and restore the adapter methods. A new plugin instance on the same vault waits for that cleanup.
+- `onunload`: save the metadata snapshot synchronously, close notices and stop admitting new work. Finish queued folder work and adapter updates before removing entries and watchers. An error on one prefix leaves the remaining prefixes eligible for cleanup. The vault retains the cleanup promise across evaluations of the bundle. Adapter methods are restored only while the corresponding wrapper still belongs to the instance.
 
 ## Metadata snapshot (fast restarts)
 
@@ -75,7 +75,7 @@ Every enable/disable runs as a fire-and-forget background task owned by the plug
 
 - `updateEnabledFolders` persists the new list and queues an index update. Each update reads the latest settings and waits for its folder operations before the next queued update starts.
 - Each task creates a persistent `Notice` (timeout 0), polls the loaded-file count every 500 ms to update the message, and hides the notice after a short grace period on completion or error.
-- `HiddenFoldersIndexer` dedupes concurrent operations per path via an `inFlight` map: calling `enablePath('.claude')` twice before the first completes returns the same in-flight promise.
+- `HiddenFoldersIndexer` queues folder operations by prefix. Each operation checks the current state when it starts. A failed removal leaves the prefix in the cleanup set so a later folder operation can retry.
 - The disable loop yields to the event loop every 250 `reconcileDeletion` calls so the main thread can keep servicing UI events on large trees.
 
 ## Desktop-only

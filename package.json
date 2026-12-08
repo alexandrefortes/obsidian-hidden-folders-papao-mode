@@ -1,5 +1,5 @@
 {
-    "name": "obsidian-hidden-folders-papao-mode",
+    "name": "hidden-folders-papao-mode",
     "version": "2.2.2",
     "description": "Index hidden root-level folders (e.g. .claude) so they appear in the file tree, metadata cache, and Bases.",
     "author": {

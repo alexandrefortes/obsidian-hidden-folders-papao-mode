@@ -11,6 +11,8 @@ void mock.module('obsidian', () => ({
         constructor(_message: string, _timeout?: number) {
             // No-op for tests
         }
+        setMessage(_message: string): void {}
+        hide(): void {}
     },
     // These are only used as types, but we provide empty implementations
     // in case they're ever accessed at runtime

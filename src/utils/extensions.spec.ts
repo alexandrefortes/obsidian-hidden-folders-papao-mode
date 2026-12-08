@@ -32,7 +32,7 @@ describe('parseExtensions', () => {
 describe('extensionNotAllowed', () => {
     const allowed = new Set(['md', 'canvas', 'base'])
 
-    test('returns false when allowlist is empty (no filtering)', () => {
+    test('allows any valid extension when the allowlist is empty', () => {
         expect(extensionNotAllowed('any/file.png', new Set())).toBe(false)
     })
 
@@ -56,6 +56,15 @@ describe('extensionNotAllowed', () => {
     test('distinguishes a hidden name from a hidden file with an extension', () => {
         expect(extensionNotAllowed('.notes', allowed)).toBe(true)
         expect(extensionNotAllowed('.notes.md', allowed)).toBe(false)
+    })
+
+    test('handles both path separators and requires a filename stem and extension', () => {
+        const unrestricted = new Set<string>()
+        expect(extensionNotAllowed('root\\.agents\\README', unrestricted)).toBe(true)
+        expect(extensionNotAllowed('root\\.agents\\.guide.MD', allowed)).toBe(false)
+        expect(extensionNotAllowed('.agents/..md', allowed)).toBe(true)
+        expect(extensionNotAllowed('.agents/README. ', unrestricted)).toBe(true)
+        expect(extensionNotAllowed('.agents/notes.m d', unrestricted)).toBe(true)
     })
 
     test('uses only the last dot for extension detection', () => {

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { App } from 'obsidian'
@@ -171,14 +171,14 @@ describe('HiddenFoldersIndexer', () => {
     })
 })
 
-function makeAdapterApp(root = '') {
+function makeAdapterApp(root = '', folders = ['.agents']) {
     const indexed = new Set<string>()
     const watchers: Record<string, boolean> = {}
     const adapter = {
-        files: {} as Record<string, unknown>,
-        list: mock(() => Promise.resolve({ files: [], folders: ['.agents'] })),
+        files: {} as Record<string, unknown> | undefined,
+        list: mock(() => Promise.resolve({ files: [] as string[], folders })),
         listRecursiveChild: mock((_parent: string, _name: string) => Promise.resolve()),
-        reconcileFile: mock((_fullPath: string, _path: string) => Promise.resolve()),
+        reconcileFile: mock((_fullPath: string, _path?: string) => Promise.resolve()),
         reconcileFolderCreation: mock((_fullPath: string, path: string) => {
             indexed.add(path)
             return Promise.resolve()
@@ -206,7 +206,8 @@ function makeAdapterApp(root = '') {
         vault: {
             adapter,
             configDir: DEFAULT_CONFIG_DIR,
-            getAllLoadedFiles: () => Array.from(indexed, (path) => ({ path }))
+            getAllLoadedFiles: () => Array.from(indexed, (path) => ({ path })),
+            getAbstractFileByPath: (path: string) => (indexed.has(path) ? { path } : null)
         }
     }
     return { adapter, indexed, indexer: new HiddenFoldersIndexer(app as unknown as App) }
@@ -284,6 +285,126 @@ describe('file admission and teardown', () => {
             '.agents/skill.md',
             true
         )
+    })
+
+    test('a disable queued during folder discovery runs after activation', async () => {
+        const { adapter, indexed, indexer } = makeAdapterApp()
+        const discovery = Promise.withResolvers<{ files: string[]; folders: string[] }>()
+        adapter.list.mockImplementationOnce(() => discovery.promise)
+        const activation = indexer.enablePath('.agents')
+        await Promise.resolve()
+        const removal = indexer.disablePath('.agents')
+        discovery.resolve({ files: [], folders: ['.agents'] })
+        await Promise.all([activation, removal])
+        expect(adapter.list).toHaveBeenCalledTimes(1)
+        expect(indexed.size).toBe(0)
+        expect(adapter.watchers).toEqual({})
+    })
+
+    test('an activation queued during removal runs after the index is cleared', async () => {
+        const { adapter, indexed, indexer } = makeAdapterApp()
+        await indexer.enablePath('.agents')
+        const started = Promise.withResolvers<void>()
+        const resume = Promise.withResolvers<void>()
+        adapter.reconcileDeletion.mockImplementationOnce(async (_fullPath, path) => {
+            started.resolve()
+            await resume.promise
+            indexed.delete(path)
+        })
+        const removal = indexer.disablePath('.agents')
+        await started.promise
+        const activation = indexer.enablePath('.agents')
+        resume.resolve()
+        await Promise.all([removal, activation])
+        expect(indexed).toEqual(new Set(['.agents']))
+        expect(adapter.watchers).toEqual({ '.agents': true })
+        await indexer.teardown()
+    })
+
+    test('a later sync can cancel every folder in an earlier sync', async () => {
+        const folders = ['.agents', '.notes']
+        const { adapter, indexed, indexer } = makeAdapterApp('', folders)
+        const discovery = Promise.withResolvers<{ files: string[]; folders: string[] }>()
+        adapter.list.mockImplementationOnce(() => discovery.promise)
+        const initial = indexer.sync(folders)
+        await Promise.resolve()
+
+        const latest = indexer.sync([])
+        discovery.resolve({ files: [], folders })
+        await Promise.all([initial, latest])
+
+        expect(indexed.size).toBe(0)
+        expect(adapter.watchers).toEqual({})
+    })
+
+    test('teardown tries each prefix even if one watcher fails to stop', async () => {
+        const { adapter, indexed, indexer } = makeAdapterApp('', ['.agents', '.notes'])
+        await indexer.enablePath('.agents')
+        await indexer.enablePath('.notes')
+        adapter.stopWatchPath.mockImplementationOnce(() => {
+            throw new Error('test watcher failure')
+        })
+        const closing = indexer.teardown()
+        await indexer.disablePath('.notes')
+        const failure = await closing.catch((error: unknown) => error)
+        expect(failure).toBeInstanceOf(AggregateError)
+        expect((failure as AggregateError).message).toBe('Hidden folder cleanup failed')
+        expect(adapter.stopWatchPath.mock.calls).toEqual([['.agents'], ['.notes']])
+        expect(indexed.size).toBe(0)
+    })
+
+    test('the original adapter handles absent paths and teardown preserves a foreign wrapper', async () => {
+        const { adapter, indexer } = makeAdapterApp()
+        const original = adapter.reconcileFile
+        const originalList = adapter.listRecursiveChild
+        await indexer.enablePath('.agents')
+        await adapter.reconcileFile('notes.md')
+        expect(original).toHaveBeenCalledWith('notes.md', undefined, undefined)
+        await adapter.reconcileFile('.agents/notes.md')
+        expect(adapter.reconcileFileInternal).toHaveBeenCalledWith(
+            '.agents/notes.md',
+            '.agents/notes.md'
+        )
+        await adapter.reconcileFile('C:/vault/.agents/notes.md')
+        expect(original).toHaveBeenCalledWith('C:/vault/.agents/notes.md', undefined, undefined)
+
+        const foreignWrapper = mock(() => Promise.resolve())
+        adapter.reconcileFile = foreignWrapper
+        await indexer.teardown()
+        expect(adapter.reconcileFile).toBe(foreignWrapper)
+        expect(adapter.listRecursiveChild).toBe(originalList)
+    })
+
+    test('a missing path is removed only if the adapter or vault had indexed it', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'hfa-deletion-'))
+        const { adapter, indexed, indexer } = makeAdapterApp(root)
+        try {
+            adapter.files = undefined
+            await indexer.enablePath('.agents')
+            await adapter.reconcileFile('.agents/missing', '.agents/missing')
+            expect(adapter.reconcileDeletion).not.toHaveBeenCalled()
+
+            indexed.add('.agents/Uppercase')
+            adapter.reconcileDeletion.mockImplementationOnce(() =>
+                Promise.reject(new Error('temporary test deletion failure'))
+            )
+            await adapter.reconcileFile('.agents/Uppercase', '.agents/uppercase')
+            expect(adapter.reconcileDeletion).toHaveBeenCalledWith(
+                '.agents/Uppercase',
+                '.agents/uppercase',
+                true
+            )
+            indexed.add('.agents/stale')
+            await adapter.reconcileFile('.agents/stale', '.agents/stale')
+            expect(adapter.reconcileDeletion).toHaveBeenCalledWith(
+                '.agents/stale',
+                '.agents/stale',
+                true
+            )
+        } finally {
+            await indexer.teardown()
+            await rmdir(root)
+        }
     })
 })
 

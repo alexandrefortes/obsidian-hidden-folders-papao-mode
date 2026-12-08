@@ -73,6 +73,20 @@ function createHarness(options?: { saveData?: () => Promise<void> }): Harness {
 }
 
 describe('updateSettings', () => {
+    test('normalizes saved folder aliases before comparing the desired index', async () => {
+        const { plugin, runBackgroundSync } = createHarness()
+        const internals = plugin as unknown as Record<string, unknown>
+        internals['loadData'] = () =>
+            Promise.resolve({ enabledFolders: ['/.claude', '.claude/', '\\.notes', '/'] })
+
+        await plugin.loadSettings()
+        expect(plugin.settings.enabledFolders).toEqual(['.claude', '.notes'])
+
+        await plugin.setFolderEnabled('/.claude/', false)
+        expect(plugin.settings.enabledFolders).toEqual(['.notes'])
+        expect(runBackgroundSync).toHaveBeenCalledTimes(1)
+    })
+
     test('commits to memory only after the write is persisted', async () => {
         let release = (): void => {}
         const gate = new Promise<void>((resolve) => {
@@ -158,7 +172,6 @@ describe('domain methods', () => {
         await pending
         expect(plugin.settings.enabledFolders).toEqual(['.claude', '.obsidian-x'])
         expect(runBackgroundSync).toHaveBeenCalledTimes(1)
-        expect(plugin.settings.enabledFolders).toEqual(['.claude', '.obsidian-x'])
     })
 
     test('a failed folder write spawns no background sync', async () => {

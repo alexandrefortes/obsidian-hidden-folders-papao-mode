@@ -9,7 +9,7 @@ import {
 } from './types/plugin-settings.intf'
 import type { PluginSettings } from './types/plugin-settings.intf'
 import { HiddenFoldersAccessSettingsTab } from './settings/settings-tab'
-import { HiddenFoldersIndexer } from './services/hidden-folders-indexer'
+import { HiddenFoldersIndexer, normalizeFolderPrefix } from './services/hidden-folders-indexer'
 import { log } from '../utils/log'
 
 const INDEX_PROGRESS_INTERVAL_MS = 500
@@ -18,12 +18,18 @@ const ERROR_NOTICE_MS = 8000
 /** Per-vault localStorage key of the metadata-cache snapshot. */
 export const METADATA_SNAPSHOT_KEY = 'hidden-folders-papao-mode:metadata-snapshot'
 const SNAPSHOT_SAVE_DELAY_MS = 5000
-const pendingTeardowns = new WeakMap<App['vault'], Promise<void>>()
+const VAULT_TEARDOWN = Symbol.for('hidden-folders-papao-mode:pending-teardown')
+type VaultWithTeardown = App['vault'] & { [VAULT_TEARDOWN]?: Promise<void> }
+export type NoticeTimers = Pick<
+    Window,
+    'setInterval' | 'clearInterval' | 'setTimeout' | 'clearTimeout'
+>
 
 export class HiddenFoldersAccessPlugin extends Plugin {
     override settings: PluginSettings = produce(createDefaultSettings(), () => {})
     indexer: HiddenFoldersIndexer = new HiddenFoldersIndexer(this.app)
     private indexUpdates: Promise<void> = Promise.resolve()
+    private readonly closeIndexNotices = new Set<() => void>()
     private initialized = false
     private unloaded = false
 
@@ -32,7 +38,12 @@ export class HiddenFoldersAccessPlugin extends Plugin {
         registerWhatsNewView(this)
         log('Initializing plugin', 'debug')
         await this.loadSettings()
-        await pendingTeardowns.get(this.app.vault)
+        const vault = this.app.vault as VaultWithTeardown
+        while (!this.unloaded) {
+            const teardown = vault[VAULT_TEARDOWN]
+            if (!teardown) break
+            await teardown
+        }
         if (this.unloaded) return
 
         this.addSettingTab(new HiddenFoldersAccessSettingsTab(this.app, this))
@@ -63,20 +74,22 @@ export class HiddenFoldersAccessPlugin extends Plugin {
     override onunload(): void {
         this.unloaded = true
         log('Unloading plugin', 'debug')
-        // Synchronous save BEFORE teardown: teardown removes the entries.
-        this.requestSnapshotSave.cancel()
-        if (this.initialized) this.saveMetadataSnapshot()
 
-        // A quick re-enable can construct a new instance on the same vault.
-        const vault = this.app.vault
-        const previous = pendingTeardowns.get(vault)
+        // The vault survives re-evaluation of the plugin bundle.
+        const vault = this.app.vault as VaultWithTeardown
+        const previous = vault[VAULT_TEARDOWN]
         const current = this.indexer.teardown().catch((err: unknown) => {
             log('Failed to remove hidden folders from the index', 'error', err)
         })
         const cleanup = Promise.all([previous, current]).then(() => {
-            if (pendingTeardowns.get(vault) === cleanup) pendingTeardowns.delete(vault)
+            if (vault[VAULT_TEARDOWN] === cleanup) delete vault[VAULT_TEARDOWN]
         })
-        pendingTeardowns.set(vault, cleanup)
+        vault[VAULT_TEARDOWN] = cleanup
+
+        for (const close of this.closeIndexNotices) close()
+        this.requestSnapshotSave.cancel()
+        // Teardown defers cleanup, so the snapshot still sees the indexed files.
+        if (this.initialized) this.saveMetadataSnapshot()
     }
 
     /**
@@ -85,9 +98,9 @@ export class HiddenFoldersAccessPlugin extends Plugin {
      * (safe in onunload) and not synced to other devices.
      */
     saveMetadataSnapshot(): void {
-        const snapshot = this.indexer.captureMetadataSnapshot(this.settings.enabledFolders)
-        if (snapshot === null) return
         try {
+            const snapshot = this.indexer.captureMetadataSnapshot(this.settings.enabledFolders)
+            if (snapshot === null) return
             this.app.saveLocalStorage(
                 METADATA_SNAPSHOT_KEY,
                 snapshot.entries.length > 0 ? snapshot : null
@@ -111,6 +124,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
      */
     private registerSnapshotTriggers(): void {
         const onPath = (file: TAbstractFile, oldPath?: string): void => {
+            if (this.unloaded) return
             if (
                 this.indexer.isIndexedPath(file.path) ||
                 (oldPath !== undefined && this.indexer.isIndexedPath(oldPath))
@@ -128,8 +142,13 @@ export class HiddenFoldersAccessPlugin extends Plugin {
 
         this.settings = produce(createDefaultSettings(), (draft: Draft<PluginSettings>) => {
             if (loaded && Array.isArray(loaded.enabledFolders)) {
-                draft.enabledFolders = loaded.enabledFolders.filter(
-                    (entry): entry is string => typeof entry === 'string'
+                draft.enabledFolders = Array.from(
+                    new Set(
+                        loaded.enabledFolders
+                            .filter((entry): entry is string => typeof entry === 'string')
+                            .map(normalizeFolderPrefix)
+                            .filter(Boolean)
+                    )
                 )
             }
             if (loaded && Array.isArray(loaded.allowedExtensions)) {
@@ -228,7 +247,9 @@ export class HiddenFoldersAccessPlugin extends Plugin {
      * runs asynchronously with per-folder progress notices.
      */
     async updateEnabledFolders(folders: readonly string[]): Promise<void> {
-        const deduped = Array.from(new Set(folders)).sort()
+        const deduped = Array.from(
+            new Set(folders.map(normalizeFolderPrefix).filter(Boolean))
+        ).sort()
         await this.updateSettings((draft) => {
             draft.enabledFolders = deduped
         })
@@ -245,12 +266,14 @@ export class HiddenFoldersAccessPlugin extends Plugin {
      * it committed synchronously).
      */
     async setFolderEnabled(folder: string, enabled: boolean): Promise<void> {
+        const path = normalizeFolderPrefix(folder)
+        if (!path) return
         await this.updateSettings((draft) => {
             const current = new Set(draft.enabledFolders)
             if (enabled) {
-                current.add(folder)
+                current.add(path)
             } else {
-                current.delete(folder)
+                current.delete(path)
             }
             draft.enabledFolders = Array.from(current).sort()
         })
@@ -259,7 +282,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
     }
 
     /**
-     * Diff the current indexer state against `target` and spawn one background
+     * Diff the current indexer state against the settings and spawn one background
      * task per folder that needs to be enabled or disabled.
      */
     private runBackgroundSync(): void {
@@ -269,7 +292,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             const tasks = Array.from(desired)
                 .filter((path) => !current.has(path))
                 .map((path) => this.startEnableTask(path))
-            for (const path of current) {
+            for (const path of this.indexer.getManagedPrefixes()) {
                 if (!desired.has(path)) tasks.push(this.startDisableTask(path))
             }
             await Promise.allSettled(tasks)
@@ -277,7 +300,7 @@ export class HiddenFoldersAccessPlugin extends Plugin {
     }
 
     /**
-     * Force a full disable + re-enable for every folder in `target`. Used when
+     * Force a full disable + re-enable for every configured folder. Used when
      * a setting (allowlist) changes and the existing injected entries need to
      * be rebuilt under the new filter.
      */
@@ -306,32 +329,10 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             log(`Skipping rebuild for missing folder "${path}"`, 'debug')
             return
         }
-        if (this.unloaded) return
-
-        const notice = new Notice(`Rebuilding index for ${path}…`, 0)
-        const tick = window.setInterval(() => {
-            const count = this.countLoaded(path)
-            notice.setMessage(`Rebuilding index for ${path}… ${count} entries`)
-        }, INDEX_PROGRESS_INTERVAL_MS)
-
-        await this.indexer
-            .disablePath(path)
-            .then(() => this.indexer.enablePath(path))
-            .then(() => {
-                this.requestSnapshotSave()
-                const count = this.countLoaded(path)
-                notice.setMessage(`Indexed ${path} (${count} entries)`)
-                window.setTimeout(() => notice.hide(), COMPLETION_NOTICE_MS)
-            })
-            .catch((err: unknown) => {
-                log(`Rebuild failed for "${path}"`, 'error', err)
-                const message = err instanceof Error ? err.message : String(err)
-                notice.setMessage(`Failed to rebuild ${path}: ${message}`)
-                window.setTimeout(() => notice.hide(), ERROR_NOTICE_MS)
-            })
-            .finally(() => {
-                window.clearInterval(tick)
-            })
+        await this.runFolderTask(path, 'Rebuilding index for', 'Indexed', async () => {
+            await this.indexer.disablePath(path)
+            if (!this.unloaded) await this.indexer.enablePath(path)
+        })
     }
 
     private async startEnableTask(path: string): Promise<void> {
@@ -342,56 +343,50 @@ export class HiddenFoldersAccessPlugin extends Plugin {
             log(`Skipping indexing for missing folder "${path}"`, 'debug')
             return
         }
-        if (this.unloaded) return
-
-        const notice = new Notice(`Indexing ${path}…`, 0)
-        const tick = window.setInterval(() => {
-            const count = this.countLoaded(path)
-            notice.setMessage(`Indexing ${path}… ${count} entries`)
-        }, INDEX_PROGRESS_INTERVAL_MS)
-
-        await this.indexer
-            .enablePath(path)
-            .then(() => {
-                this.requestSnapshotSave()
-                const count = this.countLoaded(path)
-                notice.setMessage(`Indexed ${path} (${count} entries)`)
-                window.setTimeout(() => notice.hide(), COMPLETION_NOTICE_MS)
-            })
-            .catch((err: unknown) => {
-                log(`Enable failed for "${path}"`, 'error', err)
-                const message = err instanceof Error ? err.message : String(err)
-                notice.setMessage(`Failed to index ${path}: ${message}`)
-                window.setTimeout(() => notice.hide(), ERROR_NOTICE_MS)
-            })
-            .finally(() => {
-                window.clearInterval(tick)
-            })
+        await this.runFolderTask(path, 'Indexing', 'Indexed', () => this.indexer.enablePath(path))
     }
 
-    private async startDisableTask(path: string): Promise<void> {
-        const notice = new Notice(`Removing ${path} from index…`, 0)
-        const tick = window.setInterval(() => {
-            const remaining = this.countLoaded(path)
-            notice.setMessage(`Removing ${path} from index… ${remaining} entries left`)
-        }, INDEX_PROGRESS_INTERVAL_MS)
+    private startDisableTask(path: string): Promise<void> {
+        return this.runFolderTask(path, 'Removing', 'Removed', () => this.indexer.disablePath(path))
+    }
 
-        await this.indexer
-            .disablePath(path)
-            .then(() => {
-                this.requestSnapshotSave()
-                notice.setMessage(`Removed ${path} from index`)
-                window.setTimeout(() => notice.hide(), COMPLETION_NOTICE_MS)
-            })
-            .catch((err: unknown) => {
-                log(`Disable failed for "${path}"`, 'error', err)
-                const message = err instanceof Error ? err.message : String(err)
-                notice.setMessage(`Failed to remove ${path}: ${message}`)
-                window.setTimeout(() => notice.hide(), ERROR_NOTICE_MS)
-            })
-            .finally(() => {
-                window.clearInterval(tick)
-            })
+    private async runFolderTask(
+        path: string,
+        progress: string,
+        completed: string,
+        operation: () => Promise<void>,
+        timers: NoticeTimers = window
+    ): Promise<void> {
+        if (this.unloaded) return
+
+        const notice = new Notice(`${progress} ${path}…`, 0)
+        const tick = timers.setInterval(() => {
+            notice.setMessage(`${progress} ${path}… ${this.countLoaded(path)} entries`)
+        }, INDEX_PROGRESS_INTERVAL_MS)
+        let dismiss: number | undefined
+        const close = (): void => {
+            timers.clearInterval(tick)
+            if (dismiss !== undefined) timers.clearTimeout(dismiss)
+            this.closeIndexNotices.delete(close)
+            notice.hide()
+        }
+        this.closeIndexNotices.add(close)
+
+        try {
+            await operation()
+            if (this.unloaded) return
+            this.requestSnapshotSave()
+            notice.setMessage(`${completed} ${path} (${this.countLoaded(path)} entries)`)
+            dismiss = timers.setTimeout(close, COMPLETION_NOTICE_MS)
+        } catch (err) {
+            if (this.unloaded) return
+            log(`Failed to update the index for "${path}"`, 'error', err)
+            const message = err instanceof Error ? err.message : String(err)
+            notice.setMessage(`Failed to update the index for ${path}: ${message}`)
+            dismiss = timers.setTimeout(close, ERROR_NOTICE_MS)
+        } finally {
+            if (this.closeIndexNotices.has(close)) timers.clearInterval(tick)
+        }
     }
 
     private countLoaded(prefix: string): number {

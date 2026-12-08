@@ -29,6 +29,7 @@ color_scheme: light
 # Exclude files that aren't user-facing docs.
 exclude:
     - SUMMARY.md
+    - plans
 
 footer_content: >-
     Made by <a href="https://dsebastien.net">Sébastien Dubois</a>.

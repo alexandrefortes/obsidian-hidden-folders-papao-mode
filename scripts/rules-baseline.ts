@@ -98,7 +98,8 @@ const currentCompilerOptions = async (): Promise<{
     compilerOptions: Record<string, boolean>
     types: string[]
 }> => {
-    const shown = await $`${process.execPath} x --no-install tsc --showConfig`.quiet().text()
+    const compiler = Bun.resolveSync('typescript/bin/tsc', import.meta.dir)
+    const shown = await $`${process.execPath} ${compiler} --showConfig`.quiet().text()
     const parsed = JSON.parse(shown) as {
         compilerOptions?: Record<string, unknown>
     }
